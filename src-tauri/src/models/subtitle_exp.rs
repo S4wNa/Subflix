@@ -101,26 +101,112 @@ impl SubtitleStyle {
         Self::default()
     }
 
+    // Presets pour différents styles
+    pub fn netflix_style() -> Self {
+        SubtitleStyle {
+            font_family: "Netflix Sans".to_string(),
+            font_size: 28.0,
+            bold: false,
+            italic: false,
+            underline: false,
+            primary_color: "#FFFFFF".to_string(),
+            secondary_color: "#000000".to_string(),
+            outline_color: "#000000".to_string(),
+            back_color: "#CC000000".to_string(),
+            outline: 3.0,
+            shadow: 1.0,
+            alignment: 2,
+            margin_left: 15,
+            margin_right: 15,
+            margin_vertical: 40,
+        }
+    }
+
+    pub fn cinema_style() -> Self {
+        SubtitleStyle {
+            font_family: "Helvetica".to_string(),
+            font_size: 32.0,
+            bold: false,
+            italic: false,
+            underline: false,
+            primary_color: "#FFFFFFFF".to_string(),
+            secondary_color: "#000000".to_string(),
+            outline_color: "#000000".to_string(),
+            back_color: "#00000000".to_string(), // Transparent
+            outline: 4.0,
+            shadow: 2.0,
+            alignment: 2,
+            margin_left: 20,
+            margin_right: 20,
+            margin_vertical: 60,
+        }
+    }
+
+    pub fn youtube_style() -> Self {
+        SubtitleStyle {
+            font_family: "Roboto".to_string(),
+            font_size: 26.0,
+            bold: true,
+            italic: false,
+            underline: false,
+            primary_color: "#FFFFFF".to_string(),
+            secondary_color: "#000000".to_string(),
+            outline_color: "#000000".to_string(),
+            back_color: "#99000000".to_string(),
+            outline: 2.5,
+            shadow: 1.5,
+            alignment: 2,
+            margin_left: 12,
+            margin_right: 12,
+            margin_vertical: 35,
+        }
+    }
+
     // Validation des couleurs
     pub fn validate_colors(&self) -> Result<(), String> {
         let colors = [
-            &self.primary_color,
-            &self.secondary_color,
-            &self.outline_color,
-            &self.back_color,
+            (&self.primary_color, "primary_color"),
+            (&self.secondary_color, "secondary_color"),
+            (&self.outline_color, "outline_color"),
+            (&self.back_color, "back_color"),
         ];
 
-        for color in colors.iter() {
+        for (color, name) in colors.iter() {
             if !is_valid_hex_color(color) {
-                return Err(format!("Invalid hex color: {}", color));
+                return Err(format!("Couleur hex invalide pour {}: {}", name, color));
             }
+        }
+
+        Ok(())
+    }
+
+    // Validation complète du style
+    pub fn validate(&self) -> Result<(), String> {
+        // Validation des couleurs
+        self.validate_colors()?;
+
+        // Validation des valeurs numériques
+        if self.font_size <= 0.0 || self.font_size > 200.0 {
+            return Err("Taille de police doit être entre 1 et 200".to_string());
+        }
+
+        if self.alignment == 0 || self.alignment > 9 {
+            return Err("Alignement doit être entre 1 et 9".to_string());
+        }
+
+        if self.outline < 0.0 || self.outline > 10.0 {
+            return Err("Contour doit être entre 0 et 10".to_string());
+        }
+
+        if self.shadow < 0.0 || self.shadow > 10.0 {
+            return Err("Ombre doit être entre 0 et 10".to_string());
         }
 
         Ok(())
     }
 }
 
-// Validation des couleurs hex
+// Validation des couleurs hex (améliorée)
 fn is_valid_hex_color(color: &str) -> bool {
     if !color.starts_with('#') {
         return false;
@@ -128,7 +214,11 @@ fn is_valid_hex_color(color: &str) -> bool {
 
     let hex_part = &color[1..];
     // Support #RGB, #RRGGBB, #AARRGGBB
-    matches!(hex_part.len(), 3 | 6 | 8) && hex_part.chars().all(|c| c.is_ascii_hexdigit())
+    if !matches!(hex_part.len(), 3 | 6 | 8) {
+        return false;
+    }
+
+    hex_part.chars().all(|c| c.is_ascii_hexdigit())
 }
 
 // Helper functions pour le formatage des temps
@@ -171,25 +261,42 @@ fn format_ass_time(seconds: f64) -> String {
     )
 }
 
-// Conversion hex vers couleur ASS (BGR format)
+// Conversion hex vers couleur ASS (BGR format) - améliorée
 fn hex_to_ass_color(hex: &str) -> String {
-    if hex.len() == 7 && hex.starts_with('#') {
-        let r = u32::from_str_radix(&hex[1..3], 16).unwrap_or(255);
-        let g = u32::from_str_radix(&hex[3..5], 16).unwrap_or(255);
-        let b = u32::from_str_radix(&hex[5..7], 16).unwrap_or(255);
-        format!("&H{:02X}{:02X}{:02X}", b, g, r)
-    } else if hex.len() == 9 && hex.starts_with('#') {
-        let a = u32::from_str_radix(&hex[1..3], 16).unwrap_or(128);
-        let r = u32::from_str_radix(&hex[3..5], 16).unwrap_or(255);
-        let g = u32::from_str_radix(&hex[5..7], 16).unwrap_or(255);
-        let b = u32::from_str_radix(&hex[7..9], 16).unwrap_or(255);
-        format!("&H{:02X}{:02X}{:02X}{:02X}", a, b, g, r)
-    } else {
-        "&H00FFFFFF".to_string() // Default white
+    if !is_valid_hex_color(hex) {
+        return "&H00FFFFFF".to_string(); // Default white
+    }
+
+    let hex_part = &hex[1..];
+
+    match hex_part.len() {
+        6 => {
+            // #RRGGBB
+            let r = u32::from_str_radix(&hex_part[0..2], 16).unwrap_or(255);
+            let g = u32::from_str_radix(&hex_part[2..4], 16).unwrap_or(255);
+            let b = u32::from_str_radix(&hex_part[4..6], 16).unwrap_or(255);
+            format!("&H{:02X}{:02X}{:02X}", b, g, r)
+        }
+        8 => {
+            // #AARRGGBB
+            let a = u32::from_str_radix(&hex_part[0..2], 16).unwrap_or(128);
+            let r = u32::from_str_radix(&hex_part[2..4], 16).unwrap_or(255);
+            let g = u32::from_str_radix(&hex_part[4..6], 16).unwrap_or(255);
+            let b = u32::from_str_radix(&hex_part[6..8], 16).unwrap_or(255);
+            format!("&H{:02X}{:02X}{:02X}{:02X}", a, b, g, r)
+        }
+        3 => {
+            // #RGB - expansion vers #RRGGBB
+            let r = u32::from_str_radix(&hex_part[0..1].repeat(2), 16).unwrap_or(255);
+            let g = u32::from_str_radix(&hex_part[1..2].repeat(2), 16).unwrap_or(255);
+            let b = u32::from_str_radix(&hex_part[2..3].repeat(2), 16).unwrap_or(255);
+            format!("&H{:02X}{:02X}{:02X}", b, g, r)
+        }
+        _ => "&H00FFFFFF".to_string(),
     }
 }
 
-// Exporters
+// Exporters (fonctions déjà correctes, juste quelques améliorations mineures)
 pub fn format_as_srt(segments: &[SubtitleSegment]) -> Result<String, String> {
     if segments.is_empty() {
         return Ok(String::new());
@@ -198,6 +305,11 @@ pub fn format_as_srt(segments: &[SubtitleSegment]) -> Result<String, String> {
     let mut output = String::new();
 
     for (i, segment) in segments.iter().enumerate() {
+        // Validation du segment
+        if !segment.is_valid() {
+            return Err(format!("Segment invalide à l'index {}", i));
+        }
+
         // Numéro de sous-titre
         output.push_str(&format!("{}\n", i + 1));
 
@@ -207,7 +319,17 @@ pub fn format_as_srt(segments: &[SubtitleSegment]) -> Result<String, String> {
         output.push_str(&format!("{} --> {}\n", start_time, end_time));
 
         // Texte du segment (nettoyage des caractères spéciaux)
-        let clean_text = segment.text.replace('\r', "").replace('\n', " ");
+        let clean_text = segment
+            .text
+            .replace('\r', "")
+            .replace('\n', " ")
+            .trim()
+            .to_string();
+
+        if clean_text.is_empty() {
+            return Err(format!("Texte vide dans le segment {}", i + 1));
+        }
+
         output.push_str(&format!("{}\n\n", clean_text));
     }
 
@@ -222,6 +344,10 @@ pub fn format_as_webvtt(segments: &[SubtitleSegment]) -> Result<String, String> 
     let mut output = String::from("WEBVTT\n\n");
 
     for (i, segment) in segments.iter().enumerate() {
+        if !segment.is_valid() {
+            return Err(format!("Segment invalide à l'index {}", i));
+        }
+
         // ID optionnel
         output.push_str(&format!("{}\n", i + 1));
 
@@ -231,7 +357,12 @@ pub fn format_as_webvtt(segments: &[SubtitleSegment]) -> Result<String, String> 
         output.push_str(&format!("{} --> {}\n", start_time, end_time));
 
         // Texte du segment
-        let clean_text = segment.text.replace('\r', "");
+        let clean_text = segment.text.replace('\r', "").trim().to_string();
+
+        if clean_text.is_empty() {
+            return Err(format!("Texte vide dans le segment {}", i + 1));
+        }
+
         output.push_str(&format!("{}\n\n", clean_text));
     }
 
@@ -242,19 +373,24 @@ pub fn format_as_ass(
     segments: &[SubtitleSegment],
     style: &SubtitleStyle,
 ) -> Result<String, String> {
-    if let Err(e) = style.validate_colors() {
-        return Err(e);
+    // Validation du style
+    style.validate()?;
+
+    if segments.is_empty() {
+        return Err("Aucun segment à exporter".to_string());
     }
 
     let mut output = String::new();
 
-    // Header ASS
+    // Header ASS amélioré
     output.push_str("[Script Info]\n");
     output.push_str("Title: Subflix Generated Subtitles\n");
     output.push_str("ScriptType: v4.00+\n");
     output.push_str("ScaledBorderAndShadow: yes\n");
     output.push_str("PlayResX: 1920\n");
-    output.push_str("PlayResY: 1080\n\n");
+    output.push_str("PlayResY: 1080\n");
+    output.push_str("WrapStyle: 0\n");
+    output.push_str("Collisions: Normal\n\n");
 
     // Section Styles
     output.push_str("[V4+ Styles]\n");
@@ -286,7 +422,11 @@ pub fn format_as_ass(
         "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n",
     );
 
-    for segment in segments.iter() {
+    for (i, segment) in segments.iter().enumerate() {
+        if !segment.is_valid() {
+            return Err(format!("Segment invalide à l'index {}", i));
+        }
+
         let start_time = format_ass_time(segment.start);
         let end_time = format_ass_time(segment.end);
 
@@ -296,7 +436,14 @@ pub fn format_as_ass(
             .replace('\\', "\\\\")
             .replace('{', "\\{")
             .replace('}', "\\}")
-            .replace('\n', "\\N");
+            .replace('\n', "\\N")
+            .replace('\r', "")
+            .trim()
+            .to_string();
+
+        if escaped_text.is_empty() {
+            return Err(format!("Texte vide dans le segment {}", i + 1));
+        }
 
         output.push_str(&format!(
             "Dialogue: 0,{},{},Default,,0,0,0,,{}\n",
@@ -307,7 +454,7 @@ pub fn format_as_ass(
     Ok(output)
 }
 
-// Structure pour l'exportation batch
+// Structure pour l'exportation batch (inchangée mais avec validation ajoutée)
 #[derive(Debug, Clone)]
 pub struct SubtitleExporter {
     pub segments: Vec<SubtitleSegment>,
@@ -324,6 +471,12 @@ impl SubtitleExporter {
         format: SubtitleFormat,
         output_path: &PathBuf,
     ) -> Result<(), String> {
+        println!(
+            "Export vers {} au format {:?}",
+            output_path.display(),
+            format
+        );
+
         let content = match format {
             SubtitleFormat::SRT => format_as_srt(&self.segments)?,
             SubtitleFormat::WebVTT => format_as_webvtt(&self.segments)?,
@@ -332,12 +485,14 @@ impl SubtitleExporter {
 
         // Créer le répertoire parent si nécessaire
         if let Some(parent) = output_path.parent() {
-            fs::create_dir_all(parent).map_err(|e| format!("Failed to create directory: {}", e))?;
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("Impossible de créer le répertoire: {}", e))?;
         }
 
         fs::write(output_path, content)
-            .map_err(|e| format!("Failed to write subtitle file: {}", e))?;
+            .map_err(|e| format!("Impossible d'écrire le fichier de sous-titres: {}", e))?;
 
+        println!("Export terminé: {}", output_path.display());
         Ok(())
     }
 

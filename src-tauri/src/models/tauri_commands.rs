@@ -1,21 +1,22 @@
-use serde::{Deserialize, Serialize};
-use std::sync::{Arc, Mutex};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::path::PathBuf;
-use lazy_static::lazy_static;
-
 use chrono::Utc;
+use lazy_static::lazy_static;
+use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 // Import des modules locaux
-use crate::models::transcription::{WhisperModel, WhisperTranscriber, SubtitleSegment};
 use crate::models::audio_process::MediaFile;
-use crate::models::project::{Project, ProjectStatus, ProjectInfo};
-use crate::models::subtitle_exp::{SubtitleFormat, SubtitleStyle, SubtitleExporter};
+use crate::models::project::{Project, ProjectInfo, ProjectStatus};
+use crate::models::subtitle_exp::{SubtitleExporter, SubtitleFormat, SubtitleStyle};
+use crate::models::transcription::{
+    ModelManager, SubtitleSegment, WhisperModel, WhisperTranscriber,
+};
 
 // État global pour le suivi des transcriptions
 lazy_static! {
     static ref TRANSCRIPTION_STATE: Mutex<Option<TranscriptionProgress>> = Mutex::new(None);
-    static ref ACTIVE_PROJECTS: Mutex<std::collections::HashMap<String, Arc<Mutex<Project>>>> = 
+    static ref ACTIVE_PROJECTS: Mutex<std::collections::HashMap<String, Arc<Mutex<Project>>>> =
         Mutex::new(std::collections::HashMap::new());
 }
 
@@ -53,16 +54,20 @@ pub struct TranscriptionResult {
 // === COMMANDES TAURI PRINCIPALES ===
 
 #[tauri::command]
-pub async fn start_transcription(request: TranscriptionRequest) -> Result<TranscriptionResult, String> {
+pub async fn start_transcription(
+    request: TranscriptionRequest,
+) -> Result<TranscriptionResult, String> {
+    println!("Début de transcription pour: {}", request.input_file_path);
+
     // Validation du fichier d'entrée
     if !std::path::Path::new(&request.input_file_path).exists() {
-        return Err("Input file not found".to_string());
+        return Err("Fichier d'entrée introuvable".to_string());
     }
 
     // Validation du format de fichier
     let media_file = MediaFile::from_path(&request.input_file_path)?;
     if !media_file.is_valid() {
-        return Err("Invalid or unsupported media file".to_string());
+        return Err("Fichier média invalide ou non supporté".to_string());
     }
 
     // Création du projet
@@ -70,13 +75,13 @@ pub async fn start_transcription(request: TranscriptionRequest) -> Result<Transc
     let mut project = Project::new(request.project_name.clone(), input_path)?;
     project.whisper_model = Some(request.whisper_model.clone());
     project.export_format = Some(request.export_format.clone());
-    
+
     if let Some(style) = request.subtitle_style.clone() {
         project.subtitle_style = style;
     }
 
     let project_id = project.id.clone();
-    let project_id_for_result = project_id.clone(); // Clone pour éviter le move
+    let project_id_for_result = project_id.clone();
     let project_arc = Arc::new(Mutex::new(project));
 
     // Enregistrer le projet actif
@@ -92,13 +97,12 @@ pub async fn start_transcription(request: TranscriptionRequest) -> Result<Transc
     let request_clone = request.clone();
     let project_id_clone = project_id.clone();
     let project_arc_clone = project_arc.clone();
-    
+
     tokio::spawn(async move {
         let start_time = std::time::Instant::now();
-        let result = process_transcription(request_clone, project_id_clone, project_arc_clone).await;
+        let result =
+            process_transcription(request_clone, project_id_clone, project_arc_clone).await;
         let processing_time = start_time.elapsed().as_secs_f64();
-        
-        // Nettoyer l'état après completion
         cleanup_transcription_state(&project_id, processing_time, result.is_ok()).await;
     });
 
@@ -116,14 +120,15 @@ pub async fn get_transcription_progress() -> Result<TranscriptionProgress, Strin
     let state = TRANSCRIPTION_STATE.lock().unwrap();
     match state.as_ref() {
         Some(progress) => Ok(progress.clone()),
-        None => Err("No transcription in progress".to_string()),
+        None => Err("Aucune transcription en cours".to_string()),
     }
 }
 
 #[tauri::command]
 pub async fn cancel_transcription() -> Result<bool, String> {
+    println!("Annulation de la transcription demandée");
     CANCEL_FLAG.store(true, Ordering::Relaxed);
-    
+
     // Mettre à jour tous les projets actifs
     {
         let active_projects = ACTIVE_PROJECTS.lock().unwrap();
@@ -136,17 +141,17 @@ pub async fn cancel_transcription() -> Result<bool, String> {
 
     // Réinitialiser l'état
     *TRANSCRIPTION_STATE.lock().unwrap() = None;
-    
+
     Ok(true)
 }
 
 #[tauri::command]
 pub async fn get_project_info(project_id: String) -> Result<ProjectInfo, String> {
     let active_projects = ACTIVE_PROJECTS.lock().unwrap();
-    
+
     if let Some(project_arc) = active_projects.get(&project_id) {
         let project = project_arc.lock().unwrap();
-        
+
         Ok(ProjectInfo {
             id: project.id.clone(),
             name: project.name.clone(),
@@ -157,7 +162,7 @@ pub async fn get_project_info(project_id: String) -> Result<ProjectInfo, String>
             segment_count: project.segments.len(),
         })
     } else {
-        Err("Project not found".to_string())
+        Err("Projet non trouvé".to_string())
     }
 }
 
@@ -165,7 +170,7 @@ pub async fn get_project_info(project_id: String) -> Result<ProjectInfo, String>
 pub async fn list_active_projects() -> Result<Vec<ProjectInfo>, String> {
     let active_projects = ACTIVE_PROJECTS.lock().unwrap();
     let mut projects_info = Vec::new();
-    
+
     for (_, project_arc) in active_projects.iter() {
         if let Ok(project) = project_arc.try_lock() {
             projects_info.push(ProjectInfo {
@@ -179,7 +184,7 @@ pub async fn list_active_projects() -> Result<Vec<ProjectInfo>, String> {
             });
         }
     }
-    
+
     Ok(projects_info)
 }
 
@@ -190,27 +195,29 @@ pub async fn export_subtitles(
     output_directory: String,
 ) -> Result<Vec<String>, String> {
     let active_projects = ACTIVE_PROJECTS.lock().unwrap();
-    
-    let project_arc = active_projects.get(&project_id)
-        .ok_or("Project not found")?;
-    
+
+    let project_arc = active_projects
+        .get(&project_id)
+        .ok_or("Projet non trouvé")?;
+
     let project = project_arc.lock().unwrap();
-    
+
     if project.segments.is_empty() {
-        return Err("No transcription segments available".to_string());
+        return Err("Aucun segment de transcription disponible".to_string());
     }
 
     let exporter = SubtitleExporter::new(project.segments.clone(), project.subtitle_style.clone());
     let mut output_files = Vec::new();
 
     for format in formats {
-        let filename = format!("{}_{}.{}", 
-            project.name.replace(' ', "_"), 
-            project.id, 
+        let filename = format!(
+            "{}_{}.{}",
+            project.name.replace(' ', "_"),
+            project.id,
             format.extension()
         );
         let output_path = PathBuf::from(&output_directory).join(filename);
-        
+
         exporter.export_to_file(format, &output_path)?;
         output_files.push(output_path.to_string_lossy().to_string());
     }
@@ -218,28 +225,42 @@ pub async fn export_subtitles(
     Ok(output_files)
 }
 
-// NOUVELLE COMMANDE: Export vidéo avec sous-titres incrustés
+#[tauri::command]
+pub async fn download_whisper_model(model: WhisperModel) -> Result<bool, String> {
+    println!("Téléchargement du modèle Whisper: {:?}", model);
+    let mut model_manager = ModelManager::new()?;
+    model_manager.download_model(model).await?;
+    Ok(true)
+}
+
 #[tauri::command]
 pub async fn export_video_with_subtitles(
     project_id: String,
     output_path: String,
-    cinema_format: String, // "original", "letterbox", "vertical", etc.
-    quality_preset: String, // "draft", "standard", "high", "cinema"
+    cinema_format: String,
+    quality_preset: String,
 ) -> Result<String, String> {
+    println!(
+        "Export vidéo pour projet {}: format={}, qualité={}",
+        project_id, cinema_format, quality_preset
+    );
+
     let active_projects = ACTIVE_PROJECTS.lock().unwrap();
-    let project_arc = active_projects.get(&project_id)
-        .ok_or("Project not found")?;
-    
+    let project_arc = active_projects
+        .get(&project_id)
+        .ok_or("Projet non trouvé")?;
+
     let project = project_arc.lock().unwrap();
-    
+
     if project.segments.is_empty() {
-        return Err("No transcription segments available".to_string());
+        return Err("Aucun segment de transcription disponible".to_string());
     }
 
     // Créer un fichier SRT temporaire pour FFmpeg
-    let temp_srt = format!("/tmp/temp_subtitles_{}.srt", project_id);
+    let temp_dir = std::env::temp_dir();
+    let temp_srt = temp_dir.join(format!("temp_subtitles_{}.srt", project_id));
     let exporter = SubtitleExporter::new(project.segments.clone(), project.subtitle_style.clone());
-    exporter.export_to_file(SubtitleFormat::SRT, &PathBuf::from(&temp_srt))?;
+    exporter.export_to_file(SubtitleFormat::SRT, &temp_srt)?;
 
     // Construire la commande FFmpeg selon le format
     let mut ffmpeg_cmd = std::process::Command::new("ffmpeg");
@@ -250,28 +271,34 @@ pub async fn export_video_with_subtitles(
 
     // Filtres vidéo selon le format cinéma
     let video_filter = match cinema_format.as_str() {
-        "letterbox" => format!("scale=1920:800,pad=1920:1080:0:140:black,subtitles={}", temp_srt),
-        "vertical" => format!("scale=608:1080,pad=1080:1920:236:0:black,subtitles={}", temp_srt),
-        "square" => format!("scale=1080:1080,subtitles={}", temp_srt),
-        _ => format!("subtitles={}", temp_srt), // Original
+        "letterbox" => format!(
+            "scale=1920:800,pad=1920:1080:0:140:black,subtitles={}",
+            temp_srt.to_string_lossy()
+        ),
+        "vertical" => format!(
+            "scale=608:1080,pad=1080:1920:236:0:black,subtitles={}",
+            temp_srt.to_string_lossy()
+        ),
+        "square" => format!("scale=1080:1080,subtitles={}", temp_srt.to_string_lossy()),
+        _ => format!("subtitles={}", temp_srt.to_string_lossy()), // Original
     };
-    
-    ffmpeg_cmd.arg(video_filter);
+
+    ffmpeg_cmd.arg(&video_filter);
 
     // Presets de qualité
     match quality_preset.as_str() {
         "draft" => {
             ffmpeg_cmd.args(&["-crf", "28", "-preset", "ultrafast"]);
-        },
+        }
         "standard" => {
             ffmpeg_cmd.args(&["-crf", "23", "-preset", "medium"]);
-        },
+        }
         "high" => {
             ffmpeg_cmd.args(&["-crf", "18", "-preset", "slow"]);
-        },
+        }
         "cinema" => {
             ffmpeg_cmd.args(&["-crf", "15", "-preset", "veryslow"]);
-        },
+        }
         _ => {
             ffmpeg_cmd.args(&["-crf", "23", "-preset", "medium"]);
         }
@@ -279,19 +306,90 @@ pub async fn export_video_with_subtitles(
 
     ffmpeg_cmd.args(&["-y", &output_path]);
 
+    println!("Commande FFmpeg: {:?}", ffmpeg_cmd);
+
     // Exécuter FFmpeg
-    let output = ffmpeg_cmd.output()
-        .map_err(|e| format!("Failed to execute FFmpeg: {}", e))?;
+    let output = ffmpeg_cmd
+        .output()
+        .map_err(|e| format!("Échec d'exécution de FFmpeg: {}", e))?;
 
     if !output.status.success() {
         let error_msg = String::from_utf8_lossy(&output.stderr);
-        return Err(format!("FFmpeg error: {}", error_msg));
+        return Err(format!("Erreur FFmpeg: {}", error_msg));
     }
 
     // Nettoyer le fichier temporaire
     let _ = std::fs::remove_file(&temp_srt);
 
+    println!("Export vidéo terminé: {}", output_path);
     Ok(output_path)
+}
+
+#[tauri::command]
+pub async fn cleanup_old_projects(max_age_hours: u64) -> Result<usize, String> {
+    let mut active_projects = ACTIVE_PROJECTS.lock().unwrap();
+    let now = Utc::now();
+    let mut removed_count = 0;
+
+    active_projects.retain(|_, project_arc| {
+        if let Ok(project) = project_arc.try_lock() {
+            let age = now.signed_duration_since(project.created_at);
+            let should_keep = age.num_hours() < max_age_hours as i64 || project.is_processing();
+
+            if !should_keep {
+                removed_count += 1;
+                let _ = project.cleanup_temp_files();
+            }
+
+            should_keep
+        } else {
+            true
+        }
+    });
+
+    println!("Nettoyage: {} projets supprimés", removed_count);
+    Ok(removed_count)
+}
+
+#[tauri::command]
+pub async fn get_system_info() -> Result<serde_json::Value, String> {
+    use serde_json::json;
+
+    let ffmpeg_available = check_ffmpeg_availability();
+    let active_count = ACTIVE_PROJECTS.lock().unwrap().len();
+    let cancel_flag = CANCEL_FLAG.load(Ordering::Relaxed);
+
+    println!(
+        "Info système - FFmpeg: {}, Projets actifs: {}",
+        ffmpeg_available, active_count
+    );
+
+    Ok(json!({
+        "ffmpeg_available": ffmpeg_available,
+        "whisper_models_path": get_whisper_models_directory(),
+        "active_projects_count": active_count,
+        "cancel_flag": cancel_flag,
+    }))
+}
+
+#[tauri::command]
+pub async fn list_available_models() -> Result<Vec<String>, String> {
+    let models = WhisperModel::all_models()
+        .into_iter()
+        .map(|m| format!("{:?}", m))
+        .collect();
+    Ok(models)
+}
+
+#[tauri::command]
+pub async fn list_downloaded_models() -> Result<Vec<String>, String> {
+    let model_manager = ModelManager::new()?;
+    let models = model_manager
+        .list_downloaded_models()
+        .into_iter()
+        .map(|m| format!("{:?}", m))
+        .collect();
+    Ok(models)
 }
 
 // === LOGIQUE PRINCIPALE DE TRANSCRIPTION ===
@@ -301,70 +399,114 @@ async fn process_transcription(
     project_id: String,
     project_arc: Arc<Mutex<Project>>,
 ) -> Result<Vec<String>, String> {
+    println!("Début du traitement de transcription pour {}", project_id);
+
     // ÉTAPE 1: Validation et initialisation
-    update_progress(&project_id, "Validating input file...", 5.0, Some(180), None, None).await;
-    
+    update_progress(
+        &project_id,
+        "Validation du fichier d'entrée...",
+        5.0,
+        Some(180),
+        None,
+        None,
+    )
+    .await;
+
     {
         let mut project = project_arc.lock().unwrap();
         project.update_status(ProjectStatus::AudioExtracting);
     }
 
     if CANCEL_FLAG.load(Ordering::Relaxed) {
-        return Err("Transcription cancelled".to_string());
+        return Err("Transcription annulée".to_string());
     }
 
     let media_file = MediaFile::from_path(&request.input_file_path)?;
     if !media_file.is_valid() {
-        return Err("Invalid media file".to_string());
+        return Err("Fichier média invalide".to_string());
     }
 
     // ÉTAPE 2: Extraction audio
-    update_progress(&project_id, "Extracting audio from video...", 15.0, Some(120), None, None).await;
-    
+    update_progress(
+        &project_id,
+        "Extraction audio de la vidéo...",
+        15.0,
+        Some(120),
+        None,
+        None,
+    )
+    .await;
+
     let audio_path = if media_file.is_video() {
         let extracted_path = MediaFile::extract_audio_from_video(&request.input_file_path)?;
-        
+
         {
             let mut project = project_arc.lock().unwrap();
             project.set_audio_file_path(PathBuf::from(&extracted_path));
         }
-        
+
         extracted_path
     } else {
         request.input_file_path.clone()
     };
 
     if CANCEL_FLAG.load(Ordering::Relaxed) {
-        return Err("Transcription cancelled".to_string());
+        return Err("Transcription annulée".to_string());
     }
 
     // ÉTAPE 3: Chargement du modèle Whisper
-    update_progress(&project_id, "Loading Whisper model...", 30.0, Some(90), None, None).await;
-    
+    update_progress(
+        &project_id,
+        "Chargement du modèle Whisper...",
+        30.0,
+        Some(90),
+        None,
+        None,
+    )
+    .await;
+
     {
         let mut project = project_arc.lock().unwrap();
         project.update_status(ProjectStatus::Transcribing);
     }
 
     let mut transcriber = WhisperTranscriber::new()?;
-    transcriber.load_model(request.whisper_model.clone()).await?;
+    transcriber
+        .load_model(request.whisper_model.clone())
+        .await?;
 
     if CANCEL_FLAG.load(Ordering::Relaxed) {
-        return Err("Transcription cancelled".to_string());
+        return Err("Transcription annulée".to_string());
     }
 
     // ÉTAPE 4: Transcription
-    update_progress(&project_id, "Transcribing audio...", 50.0, Some(60), None, None).await;
-    
+    update_progress(
+        &project_id,
+        "Transcription audio...",
+        50.0,
+        Some(60),
+        None,
+        None,
+    )
+    .await;
+
     let segments = transcribe_with_progress(&mut transcriber, &audio_path, &project_id).await?;
 
     if CANCEL_FLAG.load(Ordering::Relaxed) {
-        return Err("Transcription cancelled".to_string());
+        return Err("Transcription annulée".to_string());
     }
 
     // ÉTAPE 5: Sauvegarde des segments dans le projet
-    update_progress(&project_id, "Processing transcription results...", 85.0, Some(15), None, None).await;
-    
+    update_progress(
+        &project_id,
+        "Traitement des résultats de transcription...",
+        85.0,
+        Some(15),
+        None,
+        None,
+    )
+    .await;
+
     {
         let mut project = project_arc.lock().unwrap();
         project.add_segments(segments)?;
@@ -372,8 +514,16 @@ async fn process_transcription(
     }
 
     // ÉTAPE 6: Export des sous-titres
-    update_progress(&project_id, "Generating subtitle files...", 95.0, Some(5), None, None).await;
-    
+    update_progress(
+        &project_id,
+        "Génération des fichiers de sous-titres...",
+        95.0,
+        Some(5),
+        None,
+        None,
+    )
+    .await;
+
     let output_files = export_project_subtitles(&project_arc, &request).await?;
 
     // Nettoyage des fichiers temporaires
@@ -381,8 +531,17 @@ async fn process_transcription(
         let _ = MediaFile::cleanup_temp_file(&audio_path);
     }
 
-    update_progress(&project_id, "Transcription completed!", 100.0, None, None, None).await;
+    update_progress(
+        &project_id,
+        "Transcription terminée!",
+        100.0,
+        None,
+        None,
+        None,
+    )
+    .await;
 
+    println!("Transcription terminée avec succès pour {}", project_id);
     Ok(output_files)
 }
 
@@ -391,23 +550,36 @@ async fn transcribe_with_progress(
     audio_path: &str,
     project_id: &str,
 ) -> Result<Vec<SubtitleSegment>, String> {
-    // Pour l'instant, utilisation de la méthode basique
-    // TODO: Implémenter transcription avec callbacks de progrès
-    let segments = transcriber.transcribe_file(audio_path)?;
-    
+    println!("Début de la transcription de {}", audio_path);
+
+    // CHANGEMENT PRINCIPAL : .await ajouté ici
+    let segments = transcriber.transcribe_file(audio_path).await?;
+
     // Simulation de progrès pendant la transcription
     for i in 0..10 {
         if CANCEL_FLAG.load(Ordering::Relaxed) {
-            return Err("Transcription cancelled".to_string());
+            return Err("Transcription annulée".to_string());
         }
-        
+
         let progress = 50.0 + (i as f32 * 3.0); // 50% -> 80%
-        let remaining_time = Some((10 - i) * 6); // Estimation
-        
-        update_progress(project_id, "Transcribing audio...", progress, remaining_time, None, None).await;
-        tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
+        let remaining_time = Some((10 - i) * 6);
+
+        update_progress(
+            project_id,
+            "Transcription audio...",
+            progress,
+            remaining_time,
+            None,
+            None,
+        )
+        .await;
+        tokio::time::sleep(tokio::time::Duration::from_millis(200)).await;
     }
 
+    println!(
+        "Transcription terminée: {} segments générés",
+        segments.len()
+    );
     Ok(segments)
 }
 
@@ -417,29 +589,30 @@ async fn export_project_subtitles(
 ) -> Result<Vec<String>, String> {
     let project = project_arc.lock().unwrap();
     let exporter = SubtitleExporter::new(project.segments.clone(), project.subtitle_style.clone());
-    
-    let output_dir = request.output_directory.as_ref()
+
+    let output_dir = request
+        .output_directory
+        .as_ref()
         .map(|d| PathBuf::from(d))
         .unwrap_or_else(|| {
-            project.input_file_path.parent()
+            project
+                .input_file_path
+                .parent()
                 .unwrap_or(&PathBuf::from("."))
                 .to_path_buf()
         });
 
-    let base_filename = format!("{}_{}", 
-        project.name.replace(' ', "_"), 
-        project.id
-    );
-    
+    let base_filename = format!("{}_{}", project.name.replace(' ', "_"), project.id);
+
     let base_path = output_dir.join(base_filename);
     let base_path_str = base_path.to_string_lossy();
 
-    // Export du format demandé
     let filename = format!("{}.{}", base_path_str, request.export_format.extension());
     let output_path = PathBuf::from(filename);
-    
+
     exporter.export_to_file(request.export_format.clone(), &output_path)?;
-    
+
+    println!("Sous-titres exportés vers: {}", output_path.display());
     Ok(vec![output_path.to_string_lossy().to_string()])
 }
 
@@ -472,69 +645,49 @@ async fn update_progress(
     }
 }
 
-#[tauri::command]
-pub async fn cleanup_old_projects(max_age_hours: u64) -> Result<usize, String> {
-    let mut active_projects = ACTIVE_PROJECTS.lock().unwrap();
-    let now = Utc::now();
-    let mut removed_count = 0;
-
-    active_projects.retain(|_, project_arc| {
-        if let Ok(project) = project_arc.try_lock() {
-            let age = now.signed_duration_since(project.created_at);
-            let should_keep = age.num_hours() < max_age_hours as i64 || project.is_processing();
-            
-            if !should_keep {
-                removed_count += 1;
-                // Nettoyer les fichiers temporaires
-                let _ = project.cleanup_temp_files();
-            }
-            
-            should_keep
-        } else {
-            true // Garder si on ne peut pas obtenir le lock
-        }
-    });
-
-    Ok(removed_count)
-}
-
-// Nouvelle fonction pour nettoyer l'état après transcription
 async fn cleanup_transcription_state(project_id: &str, _processing_time: f64, success: bool) {
-    // Nettoyer l'état global
     *TRANSCRIPTION_STATE.lock().unwrap() = None;
-    
-    // Mettre à jour le projet final
+
     if let Some(project_arc) = ACTIVE_PROJECTS.lock().unwrap().get(project_id) {
         if let Ok(mut project) = project_arc.try_lock() {
             if success {
                 project.update_status(ProjectStatus::Completed);
             } else {
-                project.update_status(ProjectStatus::Failed("Transcription failed".to_string()));
+                project.update_status(ProjectStatus::Failed(
+                    "Échec de la transcription".to_string(),
+                ));
             }
         }
     }
-}
 
-// === COMMANDES UTILITAIRES POUR DEBUG ===
-
-#[tauri::command]
-pub async fn get_system_info() -> Result<serde_json::Value, String> {
-    use serde_json::json;
-    
-    Ok(json!({
-        "ffmpeg_available": check_ffmpeg_availability(),
-        "whisper_models_path": get_whisper_models_directory(),
-        "active_projects_count": ACTIVE_PROJECTS.lock().unwrap().len(),
-        "cancel_flag": CANCEL_FLAG.load(Ordering::Relaxed),
-    }))
+    println!(
+        "Nettoyage de l'état de transcription pour {}: succès={}",
+        project_id, success
+    );
 }
 
 fn check_ffmpeg_availability() -> bool {
-    std::process::Command::new("ffmpeg")
+    match std::process::Command::new("ffmpeg")
         .arg("-version")
         .output()
-        .map(|output| output.status.success())
-        .unwrap_or(false)
+    {
+        Ok(output) => {
+            let available = output.status.success();
+            println!(
+                "Vérification FFmpeg: {}",
+                if available {
+                    "disponible"
+                } else {
+                    "indisponible"
+                }
+            );
+            available
+        }
+        Err(_) => {
+            println!("FFmpeg non trouvé");
+            false
+        }
+    }
 }
 
 fn get_whisper_models_directory() -> String {
